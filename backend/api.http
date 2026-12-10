@@ -1,0 +1,103 @@
+### LandChain REST Client Demo (VS Code REST Client / JetBrains HTTP Client)
+### Demonstrates the full plot lifecycle AND a blocked duplicate sale attempt.
+
+@baseUrl = http://localhost:5000/api
+
+### 1. Health check
+GET {{baseUrl}}/health
+
+### 2. Login as Registrar (seeded account)
+# @name registrarLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "email": "registrar@landchain.gov.demo",
+  "password": "password123"
+}
+
+###
+@registrarToken = {{registrarLogin.response.body.token}}
+
+### 3. Login as Mr. Patil (seeded citizen)
+# @name patilLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "email": "patil@example.com",
+  "password": "password123"
+}
+
+###
+@patilToken = {{patilLogin.response.body.token}}
+
+### 4. Register a brand-new citizen (creates + funds a custodial demo wallet)
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{
+  "name": "Asha Deshmukh",
+  "email": "asha@example.com",
+  "password": "password123"
+}
+
+### 5. Registrar registers a new plot for Mr. Patil
+# @name registerPlot
+POST {{baseUrl}}/plots
+Authorization: Bearer {{registrarToken}}
+Content-Type: application/json
+
+{
+  "surveyNumber": "SUR-DEMO-2026-901",
+  "location": "Sector 9, Lakeview Enclave, Nashik",
+  "areaSqFt": 3000,
+  "ownerEmail": "patil@example.com"
+}
+
+###
+@demoPlotId = {{registerPlot.response.body.plot.id}}
+
+### 6. Mr. Patil proposes selling the plot to Ravi
+POST {{baseUrl}}/plots/{{demoPlotId}}/transfer
+Authorization: Bearer {{patilToken}}
+Content-Type: application/json
+
+{
+  "buyerEmail": "ravi@example.com",
+  "price": 2400000
+}
+
+### 7. Mr. Patil tries to propose a SECOND transfer to Priya while first is pending (BLOCKED)
+POST {{baseUrl}}/plots/{{demoPlotId}}/transfer
+Authorization: Bearer {{patilToken}}
+Content-Type: application/json
+
+{
+  "buyerEmail": "priya@example.com",
+  "price": 2500000
+}
+
+### 8. Registrar approves the pending transfer to Ravi
+POST {{baseUrl}}/plots/{{demoPlotId}}/approve
+Authorization: Bearer {{registrarToken}}
+
+### 9. DUPLICATE SALE ATTEMPT: Mr. Patil tries to sell the same plot again to Priya (BLOCKED: Only current owner)
+POST {{baseUrl}}/plots/{{demoPlotId}}/transfer
+Authorization: Bearer {{patilToken}}
+Content-Type: application/json
+
+{
+  "buyerEmail": "priya@example.com",
+  "price": 2600000
+}
+
+### 10. Public lookup of the plot with full ownership history
+GET {{baseUrl}}/plots/{{demoPlotId}}
+
+### 11. Registrar dashboard (shows totals, daily chart data, recent activity, and blocked attempts)
+GET {{baseUrl}}/admin/dashboard
+Authorization: Bearer {{registrarToken}}
+
+### 12. Public stats
+GET {{baseUrl}}/public/stats
