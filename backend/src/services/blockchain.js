@@ -3,6 +3,7 @@ const path = require("path");
 const { ethers } = require("ethers");
 const User = require("../models/User");
 const PlotMeta = require("../models/PlotMeta");
+const ActivityLog = require("../models/ActivityLog");
 const { AppError } = require("../utils/revertParser");
 
 const CONTRACT_CONFIG_PATH = path.resolve(__dirname, "../config/contract.json");
@@ -100,6 +101,9 @@ function formatPlot(plot, pendingReq, meta, userMap) {
           documentHash: pendingReq.documentHash,
           requestedAt: new Date(Number(pendingReq.requestedAt) * 1000).toISOString(),
           pending: true,
+          buyerDecision: meta?.pendingBuyerDecision?.status || "awaiting_buyer",
+          buyerDecisionAt: meta?.pendingBuyerDecision?.decidedAt || null,
+          buyerNote: meta?.pendingBuyerDecision?.buyerNote || "",
         }
       : null;
 
@@ -134,17 +138,24 @@ async function fetchEnrichedPlot(plotId) {
 
 async function fetchEnrichedPlotWithHistory(plotId) {
   const contract = getReadContract();
-  const [plot, pendingReq, historyRaw, meta, userMap] = await Promise.all([
+  const [plot, pendingReq, historyRaw, meta, userMap, historyLogs] = await Promise.all([
     contract.getPlot(plotId),
     contract.getTransferRequest(plotId),
     contract.getHistory(plotId),
     PlotMeta.findOne({ plotId: Number(plotId) }).lean(),
     buildUserWalletMap(),
+    ActivityLog.find({
+      plotId: Number(plotId),
+      type: { $in: ["registered", "approved"] },
+    })
+      .sort({ timestamp: 1 })
+      .lean(),
   ]);
 
   const enriched = formatPlot(plot, pendingReq, meta, userMap);
   const history = historyRaw.map((record, index) => {
     const ownerUser = userMap.get(record.owner.toLowerCase());
+    const matchingLog = historyLogs[index];
     return {
       step: index + 1,
       owner: record.owner,
@@ -152,6 +163,7 @@ async function fetchEnrichedPlotWithHistory(plotId) {
       timestamp: new Date(Number(record.timestamp) * 1000).toISOString(),
       price: Number(record.price),
       documentHash: record.documentHash,
+      txHash: matchingLog?.txHash || "",
     };
   });
 
@@ -184,6 +196,65 @@ async function fetchAllEnrichedPlots() {
   return plots;
 }
 
+async function inspectTransaction(txHash) {
+  if (!txHash || !/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+    throw new AppError("Invalid transaction hash format.", 400);
+  }
+  const provider = getProvider();
+  const { abi } = loadContractConfig();
+  const iface = new ethers.Interface(abi);
+
+  const [tx, receipt] = await Promise.all([
+    provider.getTransaction(txHash),
+    provider.getTransactionReceipt(txHash),
+  ]);
+
+  if (!tx) {
+    throw new AppError("Transaction not found on the current Hardhat node.", 404);
+  }
+
+  let blockTimestamp = null;
+  if (receipt?.blockNumber !== undefined && receipt?.blockNumber !== null) {
+    const block = await provider.getBlock(receipt.blockNumber);
+    if (block) {
+      blockTimestamp = new Date(Number(block.timestamp) * 1000).toISOString();
+    }
+  }
+
+  const decodedLogs = [];
+  for (const log of receipt?.logs || []) {
+    try {
+      const parsed = iface.parseLog(log);
+      if (parsed) {
+        const argsObj = {};
+        parsed.fragment.inputs.forEach((input, idx) => {
+          const val = parsed.args[idx];
+          argsObj[input.name] = typeof val === "bigint" ? val.toString() : val;
+        });
+        decodedLogs.push({
+          eventName: parsed.name,
+          args: argsObj,
+        });
+      }
+    } catch {
+      // Ignore non-LandRegistry logs
+    }
+  }
+
+  return {
+    hash: tx.hash,
+    from: tx.from,
+    to: tx.to,
+    nonce: tx.nonce,
+    blockNumber: receipt?.blockNumber ?? null,
+    timestamp: blockTimestamp,
+    status: receipt ? (receipt.status === 1 ? "Confirmed" : "Reverted") : "Pending",
+    gasUsed: receipt?.gasUsed ? receipt.gasUsed.toString() : null,
+    gasLimit: tx.gasLimit ? tx.gasLimit.toString() : null,
+    logs: decodedLogs,
+  };
+}
+
 module.exports = {
   loadContractConfig,
   getProvider,
@@ -196,4 +267,5 @@ module.exports = {
   fetchEnrichedPlot,
   fetchEnrichedPlotWithHistory,
   fetchAllEnrichedPlots,
+  inspectTransaction,
 };

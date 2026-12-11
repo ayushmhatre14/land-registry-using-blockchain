@@ -29,6 +29,21 @@ const plotMetaSchema = new mongoose.Schema({
     type: String,
     default: "",
   },
+  pendingBuyerDecision: {
+    status: {
+      type: String,
+      enum: ["awaiting_buyer", "accepted", "declined"],
+      default: "awaiting_buyer",
+    },
+    decidedAt: {
+      type: Date,
+      default: null,
+    },
+    buyerNote: {
+      type: String,
+      default: "",
+    },
+  },
   createdAt: {
     type: Date,
     default: Date.now,

@@ -7,10 +7,27 @@ const {
   fetchAllEnrichedPlots,
   getReadContract,
   hashBuffer,
+  inspectTransaction,
+  loadContractConfig,
 } = require("../services/blockchain");
 const { AppError } = require("../utils/revertParser");
 
 const router = express.Router();
+
+// GET /api/contract-info (exposes deployed LandRegistry address & ABI to MetaMask frontend)
+router.get("/contract-info", (_req, res, next) => {
+  try {
+    const cfg = loadContractConfig();
+    res.json({
+      address: cfg.address,
+      abi: cfg.abi,
+      chainId: cfg.chainId || 31337,
+      registrar: cfg.registrar,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/public/stats
 router.get("/public/stats", async (_req, res, next) => {
@@ -88,6 +105,16 @@ router.post("/verify-document", upload.any(), async (req, res, next) => {
         ? "Document verified: file hash exactly matches the tamper-proof on-chain record."
         : "Mismatch detected: this file does not match the on-chain document hash.",
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/transactions/:hash
+router.get("/transactions/:hash", async (req, res, next) => {
+  try {
+    const details = await inspectTransaction(req.params.hash);
+    res.json({ transaction: details });
   } catch (err) {
     next(err);
   }

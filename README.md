@@ -49,6 +49,7 @@ landchain/
 
 - **Node.js** v18+ (tested on Node v26) and **npm**
 - **MongoDB** running locally on port `27017` (or a valid `MONGODB_URI`)
+- **MetaMask** browser extension (for signing transactions directly in the UI)
 
 ---
 
@@ -120,6 +121,10 @@ npm run dev
 ```
 Open `http://localhost:5173` in your browser.
 
+### 8. Configure MetaMask for Hardhat Localhost
+1. Click **Sign in with MetaMask** or **Add Hardhat Network (31337)** on `/login` (or add manually: RPC URL `http://127.0.0.1:8545`, Chain ID `31337`, Currency `ETH`).
+2. To act as the seeded accounts in MetaMask, import the local Hardhat test accounts (`Account #0` for Registrar, `Account #1` for Mr. Patil, `Account #2` for Ravi, `Account #3` for Priya) printed in Terminal 1 when `npx hardhat node` starts, or connect any fresh MetaMask wallet on `/register`.
+
 ---
 
 ## Environment Variables
@@ -152,7 +157,18 @@ Open `http://localhost:5173` in your browser.
 |---|---|---|---|
 | `GET` | `/api/health` | Public | Service health check |
 | `POST` | `/api/auth/register` | Public | Register a new citizen and fund a demo wallet |
-| `POST` | `/api/auth/login` | Public | Authenticate and receive JWT |
+| `POST` | `/api/auth/login` | Public | Authenticate with email/password and receive JWT |
+| `GET` | `/api/auth/nonce` | Public | Request MetaMask sign-in challenge message |
+| `POST` | `/api/auth/metamask` | Public | Verify MetaMask signature & sign in / onboard |
+| `GET` | `/api/auth/resolve` | Authenticated | Resolve email or `0x` address to wallet details |
+| `GET` | `/api/contract-info` | Public | Deployed `LandRegistry` address, ABI, and chainId |
+| `GET` | `/api/transactions/:hash` | Public | Live receipt & decoded contract event logs |
+| `GET` | `/api/plots/:id/certificate.pdf` | Public | Downloadable PDF title extract with embedded QR |
+| `POST` | `/api/plots/sync-register` | Registrar | Sync MetaMask `registerPlot` tx to MongoDB |
+| `POST` | `/api/plots/:id/sync-transfer` | Citizen | Sync MetaMask `proposeTransfer` tx to MongoDB |
+| `POST` | `/api/plots/:id/blocked-attempt` | Citizen | Log client-side contract revert attempt |
+| `POST` | `/api/plots/:id/sync-admin` | Registrar | Sync MetaMask approve/reject/dispute tx |
+| `POST` | `/api/plots/:id/buyer-decision` | Citizen | Buyer accepts or declines an incoming offer |
 | `GET` | `/api/auth/me` | Authenticated | Return current user profile |
 | `GET` | `/api/public/stats` | Public | Live plot, transfer, and blocked-attempt counts |
 | `GET` | `/api/plots` | Public | List/search plots (`?q=`, `surveyNumber`, `location`, `owner`) |
@@ -213,5 +229,5 @@ All seeded accounts share the demo password `password123`:
 
 - **Trusted Initial Entry:** The genesis registration of a plot depends entirely on the registrar verifying off-chain paper records before entering them. If inaccurate data is entered at registration, the blockchain preserves that inaccurate baseline.
 - **No Physical Boundary or Originality Check:** A smart contract cannot inspect GPS coordinates, physical fences, or whether an uploaded scan was forged prior to initial registration; it only proves whether a file matches the hash recorded at entry time.
-- **Custodial Wallets (Demo Shortcut):** For simplicity, the Express backend generates, stores, and signs with demo private keys on behalf of users instead of requiring MetaMask or hardware wallets. Production systems must never store user private keys on a server.
+- **Mixed Demo Fallback:** The UI signs all transactions directly via **MetaMask**, while legacy/REST endpoints still support seeded local accounts for automated testing (`api.http`).
 - **Legal & Regulatory Adoption:** On-chain ownership records have no legal standing without statutory recognition, integration with government revenue/survey departments, and KYC/identity governance.

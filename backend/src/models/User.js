@@ -15,24 +15,28 @@ const userSchema = new mongoose.Schema({
   },
   passwordHash: {
     type: String,
-    required: true,
+    default: "",
   },
   role: {
     type: String,
     enum: ["registrar", "citizen"],
     default: "citizen",
   },
+  authMethod: {
+    type: String,
+    enum: ["metamask", "custodial"],
+    default: "custodial",
+  },
   walletAddress: {
     type: String,
     required: true,
     unique: true,
   },
-  // DEMO ONLY: Custodial private key stored for educational demo convenience so the backend
-  // can sign transactions on behalf of users without MetaMask.
-  // Real production systems MUST NEVER store raw user private keys on the server.
+  // DEMO ONLY: Optional custodial private key for seed/REST demo fallback.
+  // MetaMask users do not store any private key on the server.
   encryptedOrDemoPrivateKey: {
     type: String,
-    required: true,
+    default: "",
   },
   createdAt: {
     type: Date,

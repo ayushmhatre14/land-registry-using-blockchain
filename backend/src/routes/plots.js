@@ -7,15 +7,18 @@ const BlockedAttempt = require("../models/BlockedAttempt");
 const { authenticate, requireRole } = require("../middleware/auth");
 const { upload, getUploadedFile } = require("../middleware/upload");
 const { saveUploadedFile, generatePlotQr } = require("../utils/fileStorage");
+const { buildPlotCertificatePdf } = require("../utils/pdfCertificate");
 const {
   fetchAllEnrichedPlots,
   fetchEnrichedPlot,
   fetchEnrichedPlotWithHistory,
+  getProvider,
   getReadContract,
   getRegistrarWallet,
   getUserWallet,
   getWriteContract,
   hashBuffer,
+  loadContractConfig,
 } = require("../services/blockchain");
 const {
   AppError,
@@ -86,6 +89,34 @@ router.get("/:id", async (req, res, next) => {
     ]);
 
     res.json({ plot: plotDetails, activity });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/plots/:id/certificate.pdf (public downloadable PDF extract with embedded QR)
+router.get("/:id/certificate.pdf", async (req, res, next) => {
+  try {
+    const rawId = req.params.id.trim();
+    let numericId;
+
+    if (/^\d+$/.test(rawId)) {
+      numericId = Number(rawId);
+    } else {
+      const contract = getReadContract();
+      const plot = await contract.getPlotBySurvey(rawId);
+      numericId = Number(plot.id);
+    }
+
+    const plotDetails = await fetchEnrichedPlotWithHistory(numericId);
+    const pdfBuffer = await buildPlotCertificatePdf(plotDetails);
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="LandChain-Plot-${plotDetails.id}-Certificate.pdf"`
+    );
+    res.send(pdfBuffer);
   } catch (err) {
     next(err);
   }
@@ -228,6 +259,17 @@ router.post("/:id/transfer", authenticate, upload.any(), async (req, res, next) 
       saveUploadedFile(file, `transfer-${plotId}`);
     }
 
+    await PlotMeta.findOneAndUpdate(
+      { plotId },
+      {
+        pendingBuyerDecision: {
+          status: "awaiting_buyer",
+          decidedAt: null,
+          buyerNote: "",
+        },
+      }
+    );
+
     await ActivityLog.create({
       type: "proposed",
       plotId,
@@ -289,7 +331,14 @@ router.post("/:id/approve", authenticate, requireRole("registrar"), async (req, 
     const afterPlot = await fetchEnrichedPlot(plotId);
     await PlotMeta.findOneAndUpdate(
       { plotId },
-      { ownerName: afterPlot.ownerName }
+      {
+        ownerName: afterPlot.ownerName,
+        pendingBuyerDecision: {
+          status: "awaiting_buyer",
+          decidedAt: null,
+          buyerNote: "",
+        },
+      }
     );
 
     await ActivityLog.create({
@@ -332,6 +381,16 @@ router.post("/:id/reject", authenticate, async (req, res, next) => {
     const receipt = await tx.wait();
 
     const plot = await fetchEnrichedPlot(plotId);
+    await PlotMeta.findOneAndUpdate(
+      { plotId },
+      {
+        pendingBuyerDecision: {
+          status: "awaiting_buyer",
+          decidedAt: null,
+          buyerNote: "",
+        },
+      }
+    );
     await ActivityLog.create({
       type: "rejected",
       plotId,
@@ -386,6 +445,331 @@ router.post("/:id/dispute", authenticate, requireRole("registrar"), async (req, 
       message: underDispute ? "Plot marked Under Dispute." : "Dispute cleared; plot is Active.",
       txHash: receipt.hash,
       plot,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/plots/:id/buyer-decision (buyer accepts or declines a pending transfer offer)
+router.post("/:id/buyer-decision", authenticate, async (req, res, next) => {
+  try {
+    const plotId = Number(req.params.id);
+    if (!Number.isInteger(plotId) || plotId <= 0) {
+      throw new AppError("Invalid plot ID.", 400);
+    }
+
+    const { decision, note } = req.body;
+    if (!["accept", "decline"].includes(decision)) {
+      throw new AppError('Decision must be "accept" or "decline".', 400);
+    }
+
+    const currentPlot = await fetchEnrichedPlot(plotId);
+    if (!currentPlot.pendingTransfer) {
+      throw new AppError("There is no pending transfer offer for this plot.", 400);
+    }
+
+    if (
+      currentPlot.pendingTransfer.buyer.toLowerCase() !==
+      req.user.walletAddress.toLowerCase()
+    ) {
+      throw new AppError("Only the listed buyer can respond to this transfer offer.", 403);
+    }
+
+    const nextStatus = decision === "accept" ? "accepted" : "declined";
+    await PlotMeta.findOneAndUpdate(
+      { plotId },
+      {
+        pendingBuyerDecision: {
+          status: nextStatus,
+          decidedAt: new Date(),
+          buyerNote: typeof note === "string" ? note.trim().slice(0, 200) : "",
+        },
+      }
+    );
+
+    await ActivityLog.create({
+      type: decision === "accept" ? "buyer_accepted" : "buyer_declined",
+      plotId,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      txHash: "",
+      message:
+        decision === "accept"
+          ? `${req.user.name} (buyer) accepted the transfer offer for Plot #${plotId} (${currentPlot.surveyNumber})`
+          : `${req.user.name} (buyer) declined the transfer offer for Plot #${plotId} (${currentPlot.surveyNumber})`,
+    });
+
+    const updatedPlot = await fetchEnrichedPlot(plotId);
+    res.json({
+      message:
+        decision === "accept"
+          ? "Offer accepted! Waiting for final registrar approval."
+          : "Offer declined. The registrar/seller can cancel the pending transfer.",
+      plot: updatedPlot,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function verifyReceiptLogs(txHash, expectedEventName) {
+  if (!txHash || !/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+    throw new AppError("Invalid transaction hash.", 400);
+  }
+  const provider = getProvider();
+  const { address, abi } = loadContractConfig();
+  const iface = new ethers.Interface(abi);
+
+  const receipt = await provider.getTransactionReceipt(txHash);
+  if (!receipt || receipt.status !== 1) {
+    throw new AppError("Transaction was not confirmed on-chain.", 400);
+  }
+  if (!receipt.to || receipt.to.toLowerCase() !== address.toLowerCase()) {
+    throw new AppError("Transaction target does not match deployed LandRegistry.", 400);
+  }
+
+  for (const log of receipt.logs) {
+    try {
+      const parsed = iface.parseLog(log);
+      if (parsed && parsed.name === expectedEventName) {
+        return { receipt, parsed };
+      }
+    } catch {
+      // Ignore unrelated logs
+    }
+  }
+  throw new AppError(`Expected ${expectedEventName} event was not found in transaction.`, 400);
+}
+
+// POST /api/plots/sync-register (registrar MetaMask flow)
+router.post(
+  "/sync-register",
+  authenticate,
+  requireRole("registrar"),
+  upload.any(),
+  async (req, res, next) => {
+    try {
+      const { txHash } = req.body;
+      const file = getUploadedFile(req);
+      const { receipt, parsed } = await verifyReceiptLogs(txHash, "PlotRegistered");
+
+      const plotId = Number(parsed.args.plotId);
+      const surveyNumber = parsed.args.surveyNumber;
+      const areaSqFt = Number(parsed.args.areaSqFt);
+      const ownerAddress = parsed.args.owner;
+
+      const ownerUser = await User.findOne({
+        walletAddress: { $regex: new RegExp(`^${ownerAddress}$`, "i") },
+      }).lean();
+      const ownerName =
+        ownerUser?.name || `${ownerAddress.slice(0, 6)}...${ownerAddress.slice(-4)}`;
+
+      const savedFile = saveUploadedFile(file, `plot-${plotId}`);
+      const qrDataUrl = await generatePlotQr(plotId);
+
+      await PlotMeta.findOneAndUpdate(
+        { plotId },
+        {
+          plotId,
+          surveyNumber,
+          ownerName,
+          documentFilePath: savedFile.filePath,
+          documentOriginalName: savedFile.originalName,
+          qrDataUrl,
+        },
+        { upsert: true, new: true }
+      );
+
+      await ActivityLog.create({
+        type: "registered",
+        plotId,
+        actorName: req.user.name,
+        actorRole: req.user.role,
+        txHash: receipt.hash,
+        message: `Registered plot ${surveyNumber} (${areaSqFt} sq.ft.) for ${ownerName}`,
+      });
+
+      const plot = await fetchEnrichedPlot(plotId);
+      res.status(201).json({
+        message: "Plot registered on the blockchain via MetaMask.",
+        txHash: receipt.hash,
+        plot,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /api/plots/:id/sync-transfer (citizen MetaMask flow)
+router.post("/:id/sync-transfer", authenticate, upload.any(), async (req, res, next) => {
+  try {
+    const plotId = Number(req.params.id);
+    const { txHash } = req.body;
+    const file = getUploadedFile(req);
+
+    const { receipt, parsed } = await verifyReceiptLogs(txHash, "TransferProposed");
+    if (Number(parsed.args.plotId) !== plotId) {
+      throw new AppError("Transaction plotId does not match route parameter.", 400);
+    }
+
+    if (file) {
+      saveUploadedFile(file, `transfer-${plotId}`);
+    }
+
+    const buyerAddress = parsed.args.buyer;
+    const price = Number(parsed.args.price);
+    const buyerUser = await User.findOne({
+      walletAddress: { $regex: new RegExp(`^${buyerAddress}$`, "i") },
+    }).lean();
+    const buyerName =
+      buyerUser?.name || `${buyerAddress.slice(0, 6)}...${buyerAddress.slice(-4)}`;
+
+    await PlotMeta.findOneAndUpdate(
+      { plotId },
+      {
+        pendingBuyerDecision: {
+          status: "awaiting_buyer",
+          decidedAt: null,
+          buyerNote: "",
+        },
+      }
+    );
+
+    await ActivityLog.create({
+      type: "proposed",
+      plotId,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      txHash: receipt.hash,
+      message: `${req.user.name} proposed transfer of Plot #${plotId} to ${buyerName} for ₹${Math.round(price).toLocaleString("en-IN")}`,
+    });
+
+    const plot = await fetchEnrichedPlot(plotId);
+    res.json({
+      message: "Transfer proposed via MetaMask and awaiting registrar approval.",
+      txHash: receipt.hash,
+      plot,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/plots/:id/blocked-attempt (records client-side MetaMask revert on proposeTransfer)
+router.post("/:id/blocked-attempt", authenticate, async (req, res, next) => {
+  try {
+    const plotId = Number(req.params.id);
+    const reason = (req.body.reason || "Transaction reverted").trim();
+    const friendlyMessage = toFriendlyRevertMessage(reason);
+
+    await BlockedAttempt.create({
+      plotId: Number.isInteger(plotId) && plotId > 0 ? plotId : 0,
+      attemptedByName: req.user.name,
+      reason,
+      friendlyMessage,
+    });
+
+    await ActivityLog.create({
+      type: "blocked",
+      plotId: Number.isInteger(plotId) && plotId > 0 ? plotId : 0,
+      actorName: req.user.name,
+      actorRole: req.user.role,
+      txHash: "",
+      message: `Blocked transfer attempt on Plot #${plotId} by ${req.user.name}: ${reason}`,
+    });
+
+    res.json({
+      blocked: true,
+      reason,
+      error: friendlyMessage,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/plots/:id/sync-admin (registrar MetaMask approve/reject/dispute sync)
+router.post("/:id/sync-admin", authenticate, requireRole("registrar"), async (req, res, next) => {
+  try {
+    const plotId = Number(req.params.id);
+    const { action, txHash } = req.body;
+
+    const eventMap = {
+      approve: "TransferApproved",
+      reject: "TransferRejected",
+      dispute: "DisputeStatusChanged",
+    };
+    const expectedEvent = eventMap[action];
+    if (!expectedEvent) {
+      throw new AppError("Unsupported sync action.", 400);
+    }
+
+    const { receipt, parsed } = await verifyReceiptLogs(txHash, expectedEvent);
+    if (Number(parsed.args.plotId) !== plotId) {
+      throw new AppError("Transaction plotId does not match route parameter.", 400);
+    }
+
+    const afterPlot = await fetchEnrichedPlot(plotId);
+
+    if (action === "approve") {
+      await PlotMeta.findOneAndUpdate(
+        { plotId },
+        {
+          ownerName: afterPlot.ownerName,
+          pendingBuyerDecision: {
+            status: "awaiting_buyer",
+            decidedAt: null,
+            buyerNote: "",
+          },
+        }
+      );
+      await ActivityLog.create({
+        type: "approved",
+        plotId,
+        actorName: req.user.name,
+        actorRole: req.user.role,
+        txHash: receipt.hash,
+        message: `Approved transfer of Plot #${plotId} (${afterPlot.surveyNumber}) to ${afterPlot.ownerName}`,
+      });
+    } else if (action === "reject") {
+      await PlotMeta.findOneAndUpdate(
+        { plotId },
+        {
+          pendingBuyerDecision: {
+            status: "awaiting_buyer",
+            decidedAt: null,
+            buyerNote: "",
+          },
+        }
+      );
+      await ActivityLog.create({
+        type: "rejected",
+        plotId,
+        actorName: req.user.name,
+        actorRole: req.user.role,
+        txHash: receipt.hash,
+        message: `Rejected pending transfer for Plot #${plotId} (${afterPlot.surveyNumber})`,
+      });
+    } else if (action === "dispute") {
+      const underDispute = afterPlot.status === "UnderDispute";
+      await ActivityLog.create({
+        type: "dispute",
+        plotId,
+        actorName: req.user.name,
+        actorRole: req.user.role,
+        txHash: receipt.hash,
+        message: underDispute
+          ? `Marked Plot #${plotId} (${afterPlot.surveyNumber}) as Under Dispute`
+          : `Cleared dispute on Plot #${plotId} (${afterPlot.surveyNumber})`,
+      });
+    }
+
+    res.json({
+      message: "Blockchain action synced.",
+      txHash: receipt.hash,
+      plot: afterPlot,
     });
   } catch (err) {
     next(err);

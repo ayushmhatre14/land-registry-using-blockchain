@@ -3,7 +3,16 @@ const mongoose = require("mongoose");
 const activityLogSchema = new mongoose.Schema({
   type: {
     type: String,
-    enum: ["registered", "proposed", "approved", "rejected", "dispute", "blocked"],
+    enum: [
+      "registered",
+      "proposed",
+      "buyer_accepted",
+      "buyer_declined",
+      "approved",
+      "rejected",
+      "dispute",
+      "blocked",
+    ],
     required: true,
   },
   plotId: {

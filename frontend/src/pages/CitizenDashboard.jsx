@@ -10,9 +10,16 @@ import {
   MapPin,
   ShieldAlert,
   Upload,
+  Check,
+  X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../lib/api";
+import {
+  getSignedRegistryContract,
+  hashFileKeccak256,
+  parseMetaMaskError,
+} from "../lib/metamask";
 import {
   formatArea,
   formatCurrency,
@@ -33,7 +40,7 @@ import {
 } from "../components/ui";
 
 export function CitizenDashboard() {
-  const { user } = useAuth();
+  const { user, walletMismatch, metamaskInstalled } = useAuth();
 
   const [myPlots, setMyPlots] = useState([]);
   const [incoming, setIncoming] = useState([]);
@@ -54,6 +61,7 @@ export function CitizenDashboard() {
 
   // Duplicate-sale guard demo selector
   const [selectedOtherPlotId, setSelectedOtherPlotId] = useState("");
+  const [decidingPlotId, setDecidingPlotId] = useState(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -79,6 +87,22 @@ export function CitizenDashboard() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  async function handleBuyerDecision(plotId, decision) {
+    setDecidingPlotId(plotId);
+    try {
+      const res = await apiRequest(`/plots/${plotId}/buyer-decision`, {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      });
+      toast.success(res.message);
+      await loadData();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setDecidingPlotId(null);
+    }
+  }
 
   function openTransferModal(plot) {
     setTargetPlot(plot);
@@ -108,32 +132,71 @@ export function CitizenDashboard() {
     setBlockedAlert(null);
 
     try {
+      const resolved = await apiRequest(
+        `/auth/resolve?identifier=${encodeURIComponent(buyerEmail.trim())}`
+      );
+      const buyerAddress = resolved.user.walletAddress;
+
+      const { contract } = await getSignedRegistryContract(user?.walletAddress);
+      const docHash = await hashFileKeccak256(deedFile);
+
+      toast.loading("Confirm transaction in MetaMask...", { id: "mm-tx" });
+      const tx = await contract.proposeTransfer(
+        targetPlot.id,
+        buyerAddress,
+        BigInt(Math.round(Number(price))),
+        docHash
+      );
+      toast.loading("Waiting for block confirmation...", { id: "mm-tx" });
+      const receipt = await tx.wait();
+      toast.dismiss("mm-tx");
+
       const formData = new FormData();
-      formData.append("buyerEmail", buyerEmail.trim());
-      formData.append("price", String(Math.round(Number(price))));
+      formData.append("txHash", receipt.hash);
       if (deedFile) {
         formData.append("deed", deedFile);
       }
 
-      const res = await apiRequest(`/plots/${targetPlot.id}/transfer`, {
+      const res = await apiRequest(`/plots/${targetPlot.id}/sync-transfer`, {
         method: "POST",
         body: formData,
       });
 
-      toast.success(res.message || "Transfer proposed!");
+      toast.success(res.message || "Transfer proposed via MetaMask!");
       setModalOpen(false);
       await loadData();
     } catch (err) {
-      setModalOpen(false);
-      if (err.data?.blocked) {
-        setBlockedAlert({
-          plotId: targetPlot.id,
-          surveyNumber: targetPlot.surveyNumber,
-          message: err.message,
-          reason: err.data.reason,
-        });
+      toast.dismiss("mm-tx");
+      const parsed = parseMetaMaskError(err);
+
+      if (parsed.cancelled) {
+        toast.error(parsed.message);
+        return;
       }
-      toast.error(err.message);
+
+      if (parsed.revertReason) {
+        setModalOpen(false);
+        try {
+          const blockedRes = await apiRequest(`/plots/${targetPlot.id}/blocked-attempt`, {
+            method: "POST",
+            body: JSON.stringify({ reason: parsed.revertReason }),
+          });
+          setBlockedAlert({
+            plotId: targetPlot.id,
+            surveyNumber: targetPlot.surveyNumber,
+            message: blockedRes.error,
+            reason: parsed.revertReason,
+          });
+          toast.error(blockedRes.error);
+        } catch {
+          toast.error(parsed.message);
+        }
+        await loadData();
+        return;
+      }
+
+      setModalOpen(false);
+      toast.error(err.message || parsed.message);
       await loadData();
     } finally {
       setSubmitting(false);
@@ -159,6 +222,15 @@ export function CitizenDashboard() {
           <Button variant="secondary">Explore Public Registry</Button>
         </Link>
       </div>
+
+      {/* MetaMask Warning Banner */}
+      {(!metamaskInstalled || walletMismatch) && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          {!metamaskInstalled
+            ? "MetaMask extension not detected. Install MetaMask to sign land transfer transactions."
+            : "Active MetaMask wallet does not match your signed-in account. Switch accounts in MetaMask or click 'Sync MetaMask Account' in the top bar."}
+        </div>
+      )}
 
       {/* Friendly Blocked Error Panel */}
       {blockedAlert && (
@@ -315,7 +387,13 @@ export function CitizenDashboard() {
                       {plot.location}
                     </h3>
                   </div>
-                  <Badge variant="warning">Awaiting Registrar</Badge>
+                  {plot.pendingTransfer?.buyerDecision === "accepted" ? (
+                    <Badge variant="success">Accepted · Awaiting Registrar</Badge>
+                  ) : plot.pendingTransfer?.buyerDecision === "declined" ? (
+                    <Badge variant="danger">Declined by You</Badge>
+                  ) : (
+                    <Badge variant="warning">Awaiting Your Response</Badge>
+                  )}
                 </div>
 
                 <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
@@ -343,7 +421,31 @@ export function CitizenDashboard() {
                   </div>
                 </div>
 
-                <div className="mt-4">
+                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-amber-200/70 pt-3">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={plot.pendingTransfer?.buyerDecision === "accepted"}
+                    loading={decidingPlotId === plot.id}
+                    onClick={() => handleBuyerDecision(plot.id, "accept")}
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    {plot.pendingTransfer?.buyerDecision === "accepted"
+                      ? "Offer Accepted"
+                      : "Accept Offer"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={plot.pendingTransfer?.buyerDecision === "declined"}
+                    loading={decidingPlotId === plot.id}
+                    onClick={() => handleBuyerDecision(plot.id, "decline")}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    {plot.pendingTransfer?.buyerDecision === "declined"
+                      ? "Declined"
+                      : "Decline Offer"}
+                  </Button>
                   <Link to={`/plot/${plot.id}`}>
                     <Button size="sm" variant="secondary">
                       Inspect Plot History <ExternalLink className="h-3.5 w-3.5" />
@@ -409,13 +511,13 @@ export function CitizenDashboard() {
         {step === 1 ? (
           <form onSubmit={handleContinueToConfirm} className="space-y-4">
             <Input
-              label="Buyer Email Address"
+              label="Buyer Email or Wallet Address"
               name="buyerEmail"
-              type="email"
-              placeholder="e.g. ravi@example.com or priya@example.com"
+              type="text"
+              placeholder="e.g. ravi@example.com or 0x3C44..."
               value={buyerEmail}
               onChange={(e) => setBuyerEmail(e.target.value)}
-              hint="Must match a registered LandChain citizen account."
+              hint="Enter a registered citizen email or Ethereum wallet address."
               required
             />
 
@@ -480,9 +582,9 @@ export function CitizenDashboard() {
             </div>
 
             <p className="text-xs text-slate-500">
-              Submitting will call <code className="font-mono">proposeTransfer</code> on the
-              smart contract using your custodial demo wallet. The registrar must still approve
-              the transfer before ownership moves.
+              Submitting will open <strong>MetaMask</strong> to sign{" "}
+              <code className="font-mono">proposeTransfer</code> on the smart contract. The
+              registrar must still approve the transfer before ownership moves.
             </p>
 
             <div className="flex justify-end gap-2 pt-2">

@@ -23,8 +23,18 @@ import {
   AlertTriangle,
   ExternalLink,
   Activity,
+  Download,
+  SearchCode,
 } from "lucide-react";
+import { useAuth } from "../context/AuthContext";
 import { apiRequest } from "../lib/api";
+import { downloadCsv } from "../lib/csvExport";
+import {
+  getSignedRegistryContract,
+  hashFileKeccak256,
+  parseMetaMaskError,
+} from "../lib/metamask";
+import { TxInspectorModal } from "../components/TxInspectorModal";
 import {
   formatArea,
   formatCurrency,
@@ -46,6 +56,7 @@ import {
 } from "../components/ui";
 
 export function RegistrarDashboard() {
+  const { user, walletMismatch, metamaskInstalled } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
 
@@ -61,8 +72,9 @@ export function RegistrarDashboard() {
   const [confirmAction, setConfirmAction] = useState(null); // { type: 'approve'|'reject', plot }
   const [actionLoading, setActionLoading] = useState(false);
 
-  // Dispute toggling
+  // Dispute toggling & Tx Inspector
   const [togglingId, setTogglingId] = useState(null);
+  const [selectedTxHash, setSelectedTxHash] = useState("");
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -83,21 +95,38 @@ export function RegistrarDashboard() {
     e.preventDefault();
     setRegistering(true);
     try {
+      const resolved = await apiRequest(
+        `/auth/resolve?identifier=${encodeURIComponent(ownerEmail.trim())}`
+      );
+      const ownerAddress = resolved.user.walletAddress;
+
+      const { contract } = await getSignedRegistryContract(user?.walletAddress);
+      const docHash = await hashFileKeccak256(deedFile);
+
+      toast.loading("Confirm registration in MetaMask...", { id: "mm-reg" });
+      const tx = await contract.registerPlot(
+        surveyNumber.trim(),
+        location.trim(),
+        BigInt(Math.round(Number(areaSqFt))),
+        ownerAddress,
+        docHash
+      );
+      toast.loading("Waiting for block confirmation...", { id: "mm-reg" });
+      const receipt = await tx.wait();
+      toast.dismiss("mm-reg");
+
       const formData = new FormData();
-      formData.append("surveyNumber", surveyNumber.trim());
-      formData.append("location", location.trim());
-      formData.append("areaSqFt", String(Math.round(Number(areaSqFt))));
-      formData.append("ownerEmail", ownerEmail.trim());
+      formData.append("txHash", receipt.hash);
       if (deedFile) {
         formData.append("deed", deedFile);
       }
 
-      const res = await apiRequest("/plots", {
+      const res = await apiRequest("/plots/sync-register", {
         method: "POST",
         body: formData,
       });
 
-      toast.success(`Plot #${res.plot.id} registered on blockchain!`);
+      toast.success(`Plot #${res.plot.id} registered via MetaMask!`);
       setSurveyNumber("");
       setLocation("");
       setAreaSqFt("");
@@ -105,7 +134,9 @@ export function RegistrarDashboard() {
       setDeedFile(null);
       await loadDashboard();
     } catch (err) {
-      toast.error(err.message);
+      toast.dismiss("mm-reg");
+      const parsed = parseMetaMaskError(err);
+      toast.error(parsed.revertReason || err.message || parsed.message);
     } finally {
       setRegistering(false);
     }
@@ -116,13 +147,29 @@ export function RegistrarDashboard() {
     setActionLoading(true);
     try {
       const { type, plot } = confirmAction;
-      const endpoint = type === "approve" ? `/plots/${plot.id}/approve` : `/plots/${plot.id}/reject`;
-      const res = await apiRequest(endpoint, { method: "POST" });
+      const { contract } = await getSignedRegistryContract(user?.walletAddress);
+
+      toast.loading(`Confirm ${type} in MetaMask...`, { id: "mm-admin" });
+      const tx =
+        type === "approve"
+          ? await contract.approveTransfer(plot.id)
+          : await contract.rejectTransfer(plot.id);
+      toast.loading("Waiting for block confirmation...", { id: "mm-admin" });
+      const receipt = await tx.wait();
+      toast.dismiss("mm-admin");
+
+      const res = await apiRequest(`/plots/${plot.id}/sync-admin`, {
+        method: "POST",
+        body: JSON.stringify({ action: type, txHash: receipt.hash }),
+      });
+
       toast.success(res.message);
       setConfirmAction(null);
       await loadDashboard();
     } catch (err) {
-      toast.error(err.message);
+      toast.dismiss("mm-admin");
+      const parsed = parseMetaMaskError(err);
+      toast.error(parsed.revertReason || err.message || parsed.message);
     } finally {
       setActionLoading(false);
     }
@@ -132,14 +179,25 @@ export function RegistrarDashboard() {
     const nextDispute = plot.status !== "UnderDispute";
     setTogglingId(plot.id);
     try {
-      const res = await apiRequest(`/plots/${plot.id}/dispute`, {
+      const { contract } = await getSignedRegistryContract(user?.walletAddress);
+
+      toast.loading("Confirm dispute update in MetaMask...", { id: "mm-dispute" });
+      const tx = await contract.setDisputeStatus(plot.id, nextDispute);
+      toast.loading("Waiting for block confirmation...", { id: "mm-dispute" });
+      const receipt = await tx.wait();
+      toast.dismiss("mm-dispute");
+
+      const res = await apiRequest(`/plots/${plot.id}/sync-admin`, {
         method: "POST",
-        body: JSON.stringify({ underDispute: nextDispute }),
+        body: JSON.stringify({ action: "dispute", txHash: receipt.hash }),
       });
+
       toast.success(res.message);
       await loadDashboard();
     } catch (err) {
-      toast.error(err.message);
+      toast.dismiss("mm-dispute");
+      const parsed = parseMetaMaskError(err);
+      toast.error(parsed.revertReason || err.message || parsed.message);
     } finally {
       setTogglingId(null);
     }
@@ -173,11 +231,21 @@ export function RegistrarDashboard() {
           <span className="font-semibold text-emerald-800">
             {plot.pendingTransfer?.buyerName}
           </span>
-          {plot.status === "UnderDispute" && (
-            <div className="mt-1">
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {plot.pendingTransfer?.buyerDecision === "accepted" && (
+              <Badge variant="success">Accepted by Buyer</Badge>
+            )}
+            {plot.pendingTransfer?.buyerDecision === "declined" && (
+              <Badge variant="danger">Declined by Buyer</Badge>
+            )}
+            {(!plot.pendingTransfer?.buyerDecision ||
+              plot.pendingTransfer?.buyerDecision === "awaiting_buyer") && (
+              <Badge variant="warning">Awaiting Buyer</Badge>
+            )}
+            {plot.status === "UnderDispute" && (
               <Badge variant="danger">Under Dispute (Blocked)</Badge>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       ),
     },
@@ -324,6 +392,14 @@ export function RegistrarDashboard() {
         </Link>
       </div>
 
+      {(!metamaskInstalled || walletMismatch) && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          {!metamaskInstalled
+            ? "MetaMask extension not detected. Install MetaMask and import Hardhat Account #0 (Registrar) to sign admin transactions."
+            : "Active MetaMask wallet does not match the Registrar account. Switch to Account #0 in MetaMask to sign registrar transactions."}
+        </div>
+      )}
+
       {/* Stat Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {loading ? (
@@ -403,10 +479,10 @@ export function RegistrarDashboard() {
                 required
               />
               <Input
-                label="Owner Email"
+                label="Owner Email or Wallet"
                 name="ownerEmail"
-                type="email"
-                placeholder="patil@example.com"
+                type="text"
+                placeholder="patil@example.com or 0x7099..."
                 value={ownerEmail}
                 onChange={(e) => setOwnerEmail(e.target.value)}
                 required
@@ -492,6 +568,42 @@ export function RegistrarDashboard() {
         <CardHeader
           title="All Registered Plots & Dispute Management"
           subtitle="Toggle Under Dispute to freeze any transfers or approvals during legal review"
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!data?.allPlots?.length}
+              onClick={() =>
+                downloadCsv(
+                  "landchain-plots-audit.csv",
+                  [
+                    "Plot ID",
+                    "Survey Number",
+                    "Location",
+                    "Area (sq.ft.)",
+                    "Current Owner",
+                    "Owner Wallet",
+                    "Status",
+                    "Pending Buyer",
+                    "Deed Hash",
+                  ],
+                  (data?.allPlots || []).map((p) => [
+                    p.id,
+                    p.surveyNumber,
+                    p.location,
+                    p.areaSqFt,
+                    p.ownerName,
+                    p.owner,
+                    getPlotDisplayStatus(p).label,
+                    p.pendingTransfer?.buyerName || "",
+                    p.documentHash,
+                  ])
+                )
+              }
+            >
+              <Download className="h-3.5 w-3.5" /> Export Plots CSV
+            </Button>
+          }
         />
         <Table
           columns={allPlotsColumns}
@@ -512,7 +624,31 @@ export function RegistrarDashboard() {
           <CardHeader
             title="Blocked Duplicate & Invalid Sale Attempts"
             subtitle="Every revert triggered by smart-contract safeguards is logged here"
-            action={<Badge variant="danger">{data?.blockedAttempts?.length || 0} Logged</Badge>}
+            action={
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!data?.blockedAttempts?.length}
+                  onClick={() =>
+                    downloadCsv(
+                      "landchain-blocked-attempts.csv",
+                      ["Plot ID", "Attempted By", "Revert Reason", "Message", "Timestamp"],
+                      (data?.blockedAttempts || []).map((b) => [
+                        b.plotId,
+                        b.attemptedByName,
+                        b.reason,
+                        b.friendlyMessage,
+                        b.timestamp,
+                      ])
+                    )
+                  }
+                >
+                  <Download className="h-3.5 w-3.5" /> Export CSV
+                </Button>
+                <Badge variant="danger">{data?.blockedAttempts?.length || 0} Logged</Badge>
+              </div>
+            }
           />
           <Table
             columns={blockedColumns}
@@ -564,9 +700,14 @@ export function RegistrarDashboard() {
                   </div>
                   <p className="mt-1.5 font-medium text-slate-800">{act.message}</p>
                   {act.txHash && (
-                    <p className="mt-1 truncate font-mono text-[10px] text-slate-400">
-                      tx: {act.txHash}
-                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTxHash(act.txHash)}
+                      className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded-md bg-white px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-50"
+                    >
+                      <SearchCode className="h-3 w-3 shrink-0" />
+                      <span className="truncate">Inspect tx: {act.txHash}</span>
+                    </button>
                   )}
                 </li>
               ))}
@@ -636,6 +777,11 @@ export function RegistrarDashboard() {
           </div>
         )}
       </Modal>
+
+      <TxInspectorModal
+        txHash={selectedTxHash}
+        onClose={() => setSelectedTxHash("")}
+      />
     </div>
   );
 }

@@ -3,7 +3,7 @@
   "registrar": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
   "network": "localhost",
   "chainId": 31337,
-  "deployedAt": "2026-12-10T12:03:18.478Z",
+  "deployedAt": "2026-12-11T05:35:36.270Z",
   "abi": [
     {
       "inputs": [],

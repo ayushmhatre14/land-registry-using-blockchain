@@ -1,8 +1,8 @@
-import { CheckCircle2, FileText, ArrowRightLeft } from "lucide-react";
+import { CheckCircle2, FileText, ArrowRightLeft, SearchCode } from "lucide-react";
 import { formatCurrency, formatDate, shortAddress, shortHash } from "../../lib/format";
 import { Badge } from "./Badge";
 
-export function Timeline({ items = [] }) {
+export function Timeline({ items = [], onInspectTx }) {
   if (!items.length) return null;
 
   return (
@@ -55,6 +55,19 @@ export function Timeline({ items = [] }) {
                   <span className="font-mono text-slate-800">{shortHash(item.documentHash)}</span>
                 </div>
               </div>
+
+              {item.txHash && onInspectTx && (
+                <div className="mt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onInspectTx(item.txHash)}
+                    className="print:hidden inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-2.5 py-1 font-mono text-[11px] font-medium text-emerald-800 transition hover:bg-emerald-50"
+                  >
+                    <SearchCode className="h-3.5 w-3.5" />
+                    Inspect Tx: {shortHash(item.txHash)}
+                  </button>
+                </div>
+              )}
             </div>
           </li>
         );

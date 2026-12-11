@@ -13,8 +13,11 @@ import {
   AlertTriangle,
   Clock,
   ShieldCheck,
+  Printer,
+  FileDown,
 } from "lucide-react";
 import { apiRequest } from "../lib/api";
+import { TxInspectorModal } from "../components/TxInspectorModal";
 import {
   formatArea,
   formatCurrency,
@@ -37,6 +40,7 @@ export function PlotDetailPage() {
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState(null);
   const [dragActive, setDragActive] = useState(false);
+  const [selectedTxHash, setSelectedTxHash] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -130,14 +134,31 @@ export function PlotDetailPage() {
 
   const status = getPlotDisplayStatus(plot);
   const publicPlotUrl = `${window.location.origin}/plot/${plot.id}`;
+  const apiBase = import.meta.env.VITE_API_URL || "/api";
+  const pdfUrl = `${apiBase}/plots/${plot.id}/certificate.pdf`;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-6xl space-y-6 px-4 py-8 sm:px-6 lg:px-8 print:py-2">
+      {/* Print-Only Certificate Masthead */}
+      <div className="hidden rounded-xl border-2 border-emerald-900 bg-emerald-950 p-5 text-white print:block">
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-widest text-emerald-300">
+              LandChain — Blockchain Land Registry
+            </p>
+            <h2 className="mt-1 text-xl font-bold">Official Digital Title Certificate</h2>
+          </div>
+          <p className="text-right text-xs text-emerald-200">
+            Plot #{plot.id} · {plot.surveyNumber}
+          </p>
+        </div>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <Link
             to="/"
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-900"
+            className="print:hidden inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-900"
           >
             <ArrowLeft className="h-3.5 w-3.5" /> Back to Public Explorer
           </Link>
@@ -153,6 +174,17 @@ export function PlotDetailPage() {
             <MapPin className="h-4 w-4 text-slate-400" />
             Plot #{plot.id} · {plot.location}
           </p>
+        </div>
+
+        <div className="print:hidden flex flex-wrap items-center gap-2">
+          <a href={pdfUrl} target="_blank" rel="noopener noreferrer">
+            <Button variant="secondary" size="sm">
+              <FileDown className="h-4 w-4" /> Download PDF Extract
+            </Button>
+          </a>
+          <Button variant="primary" size="sm" onClick={() => window.print()}>
+            <Printer className="h-4 w-4" /> Print Certificate
+          </Button>
         </div>
       </div>
 
@@ -279,11 +311,11 @@ export function PlotDetailPage() {
           title="Ownership History Timeline"
           subtitle="Complete chronological chain of custody stored on the blockchain"
         />
-        <Timeline items={plot.history || []} />
+        <Timeline items={plot.history || []} onInspectTx={setSelectedTxHash} />
       </Card>
 
       {/* Verify a Document Drop Zone */}
-      <Card>
+      <Card className="print:hidden">
         <CardHeader
           title="Verify a Land Deed Document"
           subtitle="Upload any file to compute its Keccak-256 fingerprint locally via the verification API and compare against the on-chain hash."
@@ -369,6 +401,15 @@ export function PlotDetailPage() {
           </div>
         )}
       </Card>
+
+      <p className="hidden text-center text-xs text-slate-500 print:block">
+        Educational demo certificate — verify live on-chain record at {publicPlotUrl}
+      </p>
+
+      <TxInspectorModal
+        txHash={selectedTxHash}
+        onClose={() => setSelectedTxHash("")}
+      />
     </div>
   );
 }

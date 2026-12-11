@@ -50,6 +50,7 @@ app.get("/api/health", (_req, res) => {
 
 app.use("/api/public", publicLimiter);
 app.use("/api/verify-document", publicLimiter);
+app.use("/api/transactions", publicLimiter);
 app.use("/api/plots", (req, res, next) => {
   if (req.method === "GET") {
     return publicLimiter(req, res, next);
